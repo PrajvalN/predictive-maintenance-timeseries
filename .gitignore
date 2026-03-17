@@ -5,3 +5,5 @@ __pycache__/
 images/*.html
 images/*.png
 !images/.gitkeep
+data/*.txt
+data/*.TXT
