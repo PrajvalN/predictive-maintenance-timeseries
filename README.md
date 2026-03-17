@@ -36,7 +36,17 @@ This project simulates that real-world analytics workflow using publicly availab
 
 ## Dataset
 
-This repository uses the **NASA C-MAPSS turbofan engine degradation simulation dataset**, a widely used benchmark dataset for predictive maintenance research.
+This project uses the NASA C-MAPSS (Commercial Modular Aero-Propulsion System Simulation) turbofan engine degradation dataset.
+
+The dataset is publicly available from the NASA Prognostics Center of Excellence and NASA Open Data Portal:
+
+- https://data.nasa.gov/dataset/cmapss-jet-engine-simulated-data
+- https://ti.arc.nasa.gov/tech/dash/groups/pcoe/prognostic-data-repository/
+
+Reference:
+Saxena, A. & Goebel, K. (2008). Turbofan Engine Degradation Simulation Data Set. NASA Ames Prognostics Data Repository.
+
+Note: Raw dataset files are intentionally excluded from version control to keep the repository lightweight.
 
 Recommended subset for this repository:
 

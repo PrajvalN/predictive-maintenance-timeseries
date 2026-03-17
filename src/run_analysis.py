@@ -1,3 +1,22 @@
+"""
+Predictive Maintenance Time Series Analysis
+==========================================
+
+This script builds a practical Remaining Useful Life (RUL) prediction workflow
+using NASA's C-MAPSS turbofan engine degradation dataset (FD001 subset).
+
+The workflow is intentionally lightweight and portfolio-friendly. It focuses on:
+- preparing multivariate engine sensor data
+- engineering simple time-aware features
+- training a baseline Random Forest regression model
+- evaluating model performance on held-out test trajectories
+- generating visual outputs that support maintenance planning discussions
+
+The goal is not to produce the most optimized predictive maintenance model.
+Instead, the goal is to demonstrate a clear, reproducible analytics workflow
+that connects time-series sensor data to reliability-oriented business insight.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,6 +29,9 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 
+# Project paths
+# -------------
+# BASE_DIR points to the project root so outputs can be written in a predictable location.
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 IMAGES_DIR = BASE_DIR / "images"
@@ -18,6 +40,8 @@ TRAIN_FILE = DATA_DIR / "train_FD001.txt"
 TEST_FILE = DATA_DIR / "test_FD001.txt"
 RUL_FILE = DATA_DIR / "RUL_FD001.txt"
 
+# Raw C-MAPSS column layout:
+# engine identifier, cycle number, three operating settings, then 21 sensors.
 COLUMNS: List[str] = [
     "engine_id",
     "cycle",
@@ -26,8 +50,8 @@ COLUMNS: List[str] = [
     "op_setting_3",
 ] + [f"sensor_{i}" for i in range(1, 22)]
 
-# Commonly used sensors in simple C-MAPSS baselines.
-# This avoids obviously flat / low-information columns for a fast portfolio project.
+# A compact set of sensors commonly used in quick C-MAPSS baselines.
+# This keeps the project focused while avoiding obviously uninformative columns.
 SELECTED_SENSORS = [
     "sensor_2",
     "sensor_3",
@@ -46,19 +70,25 @@ SELECTED_SENSORS = [
 
 
 def ensure_directories() -> None:
+    """Create output directories if they do not already exist."""
     IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 
 
-
 def load_nasa_file(path: Path) -> pd.DataFrame:
+    """
+    Load one NASA C-MAPSS text file into a DataFrame.
+
+    The raw files are whitespace-delimited and may include trailing blank columns,
+    so this function trims any extras and assigns clean column names.
+    """
     if not path.exists():
         raise FileNotFoundError(
-            f"Missing file: {path.name}. Put the NASA FD001 files into the data/ folder."
+            f"Missing file: {path.name}. Place the NASA FD001 files inside the data/ folder."
         )
 
     df = pd.read_csv(path, sep=r"\s+", header=None)
 
-    # Some raw files include trailing blank columns; drop extras if present.
+    # Some raw files include empty trailing columns; keep only the expected fields.
     if df.shape[1] > len(COLUMNS):
         df = df.iloc[:, : len(COLUMNS)]
 
@@ -66,11 +96,16 @@ def load_nasa_file(path: Path) -> pd.DataFrame:
     return df
 
 
-
 def load_rul_file(path: Path) -> pd.Series:
+    """
+    Load the test-set RUL target file.
+
+    The RUL file contains one value per engine in the test set, representing
+    the additional cycles remaining after the final observed test cycle.
+    """
     if not path.exists():
         raise FileNotFoundError(
-            f"Missing file: {path.name}. Put the NASA FD001 files into the data/ folder."
+            f"Missing file: {path.name}. Place the NASA FD001 files inside the data/ folder."
         )
 
     df = pd.read_csv(path, sep=r"\s+", header=None)
@@ -78,45 +113,70 @@ def load_rul_file(path: Path) -> pd.Series:
     return df.iloc[:, 0]
 
 
-
 def add_training_rul(df: pd.DataFrame) -> pd.DataFrame:
-    max_cycle = df.groupby("engine_id")["cycle"].transform("max")
-    df = df.copy()
-    df["RUL"] = max_cycle - df["cycle"]
-    return df
+    """
+    Compute Remaining Useful Life for each row in the training set.
 
+    For the training data, the failure point is known, so RUL is simply:
+    max cycle for the engine - current cycle.
+    """
+    max_cycle = df.groupby("engine_id")["cycle"].transform("max")
+    output = df.copy()
+    output["RUL"] = max_cycle - output["cycle"]
+    return output
 
 
 def add_test_rul(test_df: pd.DataFrame, rul_targets: pd.Series) -> pd.DataFrame:
-    test_df = test_df.copy()
-    max_cycles = test_df.groupby("engine_id")["cycle"].max().reset_index()
+    """
+    Reconstruct row-level RUL values for the test set.
+
+    NASA provides one RUL value per test engine, measured from the last observed
+    cycle in the test file. This function converts that into a row-level target
+    so the model can be evaluated across the full test trajectories.
+    """
+    output = test_df.copy()
+
+    max_cycles = output.groupby("engine_id")["cycle"].max().reset_index()
     max_cycles.columns = ["engine_id", "max_cycle_seen"]
     max_cycles["extra_rul"] = rul_targets.values
-    max_cycles["true_failure_cycle"] = max_cycles["max_cycle_seen"] + max_cycles["extra_rul"]
+    max_cycles["true_failure_cycle"] = (
+        max_cycles["max_cycle_seen"] + max_cycles["extra_rul"]
+    )
 
-    test_df = test_df.merge(max_cycles, on="engine_id", how="left")
-    test_df["RUL"] = test_df["true_failure_cycle"] - test_df["cycle"]
-    return test_df
-
+    output = output.merge(max_cycles, on="engine_id", how="left")
+    output["RUL"] = output["true_failure_cycle"] - output["cycle"]
+    return output
 
 
 def engineer_features(df: pd.DataFrame, sensors: Iterable[str]) -> pd.DataFrame:
-    df = df.copy().sort_values(["engine_id", "cycle"])
+    """
+    Build simple time-aware features for each engine trajectory.
+
+    For each selected sensor, this function creates:
+    - a 5-cycle rolling average
+    - a 1-cycle lag
+    - a first difference relative to the lag value
+
+    These features help capture gradual degradation patterns over time.
+    """
+    output = df.copy().sort_values(["engine_id", "cycle"])
 
     for sensor in sensors:
-        df[f"{sensor}_roll5"] = (
-            df.groupby("engine_id")[sensor]
-            .transform(lambda s: s.rolling(window=5, min_periods=1).mean())
+        output[f"{sensor}_roll5"] = (
+            output.groupby("engine_id")[sensor]
+            .transform(lambda series: series.rolling(window=5, min_periods=1).mean())
         )
-        df[f"{sensor}_lag1"] = df.groupby("engine_id")[sensor].shift(1)
-        df[f"{sensor}_delta1"] = df[sensor] - df[f"{sensor}_lag1"]
+        output[f"{sensor}_lag1"] = output.groupby("engine_id")[sensor].shift(1)
+        output[f"{sensor}_delta1"] = output[sensor] - output[f"{sensor}_lag1"]
 
-    df = df.bfill().fillna(0)
-    return df
-
+    # Backfill handles the first lag value within each trajectory; remaining
+    # nulls are set to zero so the model receives a fully numeric feature matrix.
+    output = output.bfill().fillna(0)
+    return output
 
 
 def build_feature_list(sensors: Iterable[str]) -> List[str]:
+    """Return the final feature set used for model training and scoring."""
     features = ["cycle", "op_setting_1", "op_setting_2", "op_setting_3"]
     for sensor in sensors:
         features.extend(
@@ -130,9 +190,10 @@ def build_feature_list(sensors: Iterable[str]) -> List[str]:
     return features
 
 
-
 def save_plot_engine_lifecycle(train_df: pd.DataFrame) -> None:
+    """Plot the distribution of observed engine lifetimes in the training set."""
     max_cycles = train_df.groupby("engine_id")["cycle"].max()
+
     plt.figure(figsize=(10, 6))
     plt.hist(max_cycles, bins=20)
     plt.title("Engine Lifecycle Distribution (Training Set)")
@@ -143,14 +204,21 @@ def save_plot_engine_lifecycle(train_df: pd.DataFrame) -> None:
     plt.close()
 
 
-
 def save_plot_sensor_trend(train_df: pd.DataFrame) -> None:
+    """
+    Visualize a representative sensor trend across a small sample of engines.
+
+    This helps show how degradation patterns evolve over time and gives the
+    project a more interpretable operational narrative.
+    """
     sample_engines = [1, 2, 3, 4, 5]
     sensor = "sensor_11"
+
     plt.figure(figsize=(10, 6))
     for engine_id in sample_engines:
         subset = train_df[train_df["engine_id"] == engine_id]
         plt.plot(subset["cycle"], subset[sensor], label=f"Engine {engine_id}")
+
     plt.title(f"{sensor} Trend Across Engine Cycles")
     plt.xlabel("Cycle")
     plt.ylabel(sensor)
@@ -160,8 +228,8 @@ def save_plot_sensor_trend(train_df: pd.DataFrame) -> None:
     plt.close()
 
 
-
 def save_plot_rul_distribution(train_df: pd.DataFrame) -> None:
+    """Plot the distribution of Remaining Useful Life values in the training set."""
     plt.figure(figsize=(10, 6))
     plt.hist(train_df["RUL"], bins=30)
     plt.title("Remaining Useful Life Distribution")
@@ -172,13 +240,15 @@ def save_plot_rul_distribution(train_df: pd.DataFrame) -> None:
     plt.close()
 
 
-
 def save_plot_predicted_vs_actual(y_true: np.ndarray, y_pred: np.ndarray) -> None:
+    """Compare model predictions against observed RUL values."""
     plt.figure(figsize=(8, 8))
     plt.scatter(y_true, y_pred, alpha=0.6)
+
     min_val = min(y_true.min(), y_pred.min())
     max_val = max(y_true.max(), y_pred.max())
     plt.plot([min_val, max_val], [min_val, max_val])
+
     plt.title("Predicted vs Actual RUL")
     plt.xlabel("Actual RUL")
     plt.ylabel("Predicted RUL")
@@ -187,9 +257,10 @@ def save_plot_predicted_vs_actual(y_true: np.ndarray, y_pred: np.ndarray) -> Non
     plt.close()
 
 
-
 def save_plot_error_distribution(y_true: np.ndarray, y_pred: np.ndarray) -> None:
+    """Show the distribution of model error to highlight over- and under-prediction."""
     errors = y_true - y_pred
+
     plt.figure(figsize=(10, 6))
     plt.hist(errors, bins=30)
     plt.title("Prediction Error Distribution")
@@ -200,10 +271,17 @@ def save_plot_error_distribution(y_true: np.ndarray, y_pred: np.ndarray) -> None
     plt.close()
 
 
-
 def save_plot_survival_curve(train_df: pd.DataFrame) -> None:
+    """
+    Create a simple survival-style curve using observed failure cycles.
+
+    This is not a formal Weibull model. It is a lightweight visualization that
+    helps frame the project in a reliability analytics context.
+    """
     failure_cycles = train_df.groupby("engine_id")["cycle"].max().sort_values().to_numpy()
-    survival_probability = 1.0 - (np.arange(1, len(failure_cycles) + 1) / len(failure_cycles))
+    survival_probability = 1.0 - (
+        np.arange(1, len(failure_cycles) + 1) / len(failure_cycles)
+    )
 
     plt.figure(figsize=(10, 6))
     plt.step(failure_cycles, survival_probability, where="post")
@@ -215,8 +293,10 @@ def save_plot_survival_curve(train_df: pd.DataFrame) -> None:
     plt.close()
 
 
-
 def evaluate_model(y_true: np.ndarray, y_pred: np.ndarray) -> pd.DataFrame:
+    """
+    Calculate core regression metrics and save them for quick portfolio review.
+    """
     rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
     mae = float(mean_absolute_error(y_true, y_pred))
     r2 = float(r2_score(y_true, y_pred))
@@ -231,8 +311,8 @@ def evaluate_model(y_true: np.ndarray, y_pred: np.ndarray) -> pd.DataFrame:
     return metrics
 
 
-
 def main() -> None:
+    """Run the end-to-end predictive maintenance workflow."""
     ensure_directories()
 
     print("Loading NASA FD001 data...")
@@ -240,6 +320,7 @@ def main() -> None:
     test_df = load_nasa_file(TEST_FILE)
     rul_targets = load_rul_file(RUL_FILE)
 
+    # Add row-level Remaining Useful Life targets to both train and test data.
     train_df = add_training_rul(train_df)
     test_df = add_test_rul(test_df, rul_targets)
 
@@ -268,6 +349,8 @@ def main() -> None:
     print("Saving evaluation metrics and plots...")
     metrics = evaluate_model(y_test.to_numpy(), y_pred)
 
+    # Save feature importance so the repo also shows which variables the
+    # baseline model relied on most strongly.
     feature_importance = pd.DataFrame(
         {"feature": features, "importance": model.feature_importances_}
     ).sort_values("importance", ascending=False)
